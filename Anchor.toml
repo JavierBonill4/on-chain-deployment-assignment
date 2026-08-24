@@ -1,22 +1,20 @@
 [toolchain]
-# Pinning these means every student builds with identical tooling regardless of
-# what is already on their machine. Anchor installs/switches automatically.
 
 [features]
 resolution = true
 skip-lint = false
 
 [programs.devnet]
-onchain_site = "AdHWWgU2NXj6eBnz1WDPfpXHGyzi6jYWRjG5GZ8H1q8d"
+onchain_site = "D14EC3f5go5eQnAawpkC396DmnG31jPQqWoNsgR4UNy7"
 
 [programs.localnet]
-onchain_site = "AdHWWgU2NXj6eBnz1WDPfpXHGyzi6jYWRjG5GZ8H1q8d"
+onchain_site = "D14EC3f5go5eQnAawpkC396DmnG31jPQqWoNsgR4UNy7"
 
 [registry]
 url = "https://api.apr.dev"
 
 [provider]
-cluster = "devnet"
+cluster = "Devnet"
 wallet = "~/.config/solana/id.json"
 
 [scripts]

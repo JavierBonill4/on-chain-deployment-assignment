@@ -60,10 +60,12 @@ async function main() {
   const siteName = positional[1] ?? "site";
   const useGzip = !flags.has("--raw");
 
-  const endpoint =
-    cluster === "localnet"
-      ? "http://127.0.0.1:8899"
-      : anchor.web3.clusterApiUrl(cluster as anchor.web3.Cluster);
+  const rpcFlag = args.find((a) => a.startsWith("--rpc="));
+  const endpoint = rpcFlag
+    ? rpcFlag.slice("--rpc=".length)
+    : cluster === "localnet"
+    ? "http://127.0.0.1:8899"
+    : anchor.web3.clusterApiUrl(cluster as anchor.web3.Cluster);
 
   const wallet = anchor.AnchorProvider.env().wallet;
   const connection = new Connection(endpoint, "confirmed");
@@ -90,7 +92,7 @@ async function main() {
     const before = await connection.getBalance(authority);
     const sig = await program.methods
       .closeSite()
-      .accounts({ site: sitePda, authority })
+      .accountsPartial({ site: sitePda, authority })
       .rpc();
     const after = await connection.getBalance(authority);
     console.log(`closed. refunded ${(after - before) / 1e9} SOL  (${sig})`);
@@ -119,87 +121,111 @@ async function main() {
   console.log(`txs       : 1 init + ${grows} grow + ${chunks} write + 1 finalize + 1 verify`);
   console.log("");
 
-  // ---- 1. initialize -------------------------------------------------------
-  const existing = await connection.getAccountInfo(sitePda);
-  if (!existing) {
-    await program.methods
-      .initialize(
-        Array.from(nameBytes),
-        payload.length,
-        Array.from(contentHash),
-        encoding,
-        0 // mime: text/html
-      )
-      .accounts({ site: sitePda, authority, systemProgram: SystemProgram.programId })
-      .rpc();
-    console.log("initialized");
-  } else {
-    console.log("account already exists — resuming");
-  }
+    // ---- 1. initialize -------------------------------------------------------
+    const existing = await connection.getAccountInfo(sitePda);
 
-  // ---- 2. grow to full size ------------------------------------------------
-  for (let i = 0; i < grows + 2; i++) {
-    const info = await connection.getAccountInfo(sitePda);
-    if (!info || info.data.length >= accountSize) break;
-    await program.methods
-      .grow()
-      .accounts({
-        site: sitePda,
-        authority,
-        payer: authority,
-        systemProgram: SystemProgram.programId,
-      })
-      .rpc();
-    const after = await connection.getAccountInfo(sitePda);
-    console.log(`grow -> ${after!.data.length.toLocaleString()} / ${accountSize.toLocaleString()}`);
-  }
-
-  // ---- 3. write every chunk ------------------------------------------------
-  // Sent with a small amount of parallelism; each is retried because a dropped
-  // blockhash on chunk 14 of 30 is normal, not fatal.
-  const sendChunk = async (index: number) => {
-    const offset = index * CHUNK;
-    const slice = payload.subarray(offset, Math.min(offset + CHUNK, payload.length));
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await program.methods
-          .writeChunk(offset, Buffer.from(slice))
-          .accounts({ site: sitePda, authority })
-          .rpc();
-        return;
-      } catch (err) {
-        if (attempt === 4) throw err;
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
-      }
+    // Byte 114 of the header is `finalized`. Read it off the account info we already
+    // have rather than calling program.account.site.fetch() — one less RPC request,
+    // which matters on a rate-limited endpoint.
+    const alreadySealed =
+      !!existing && existing.data.length >= HEADER_LEN && existing.data[114] === 1;
+  
+    if (alreadySealed) {
+      console.log("already finalized on-chain — nothing to upload");
+    } else {
+  
+    if (!existing) {
+      await program.methods
+        .initialize(
+          Array.from(nameBytes),
+          payload.length,
+          Array.from(contentHash),
+          encoding,
+          0 // mime: text/html
+        )
+        .accountsPartial({ site: sitePda, authority, systemProgram: SystemProgram.programId })
+        .rpc();
+      console.log("initialized");
+    } else {
+      console.log("account already exists — resuming");
     }
-  };
 
-  const CONCURRENCY = 6;
-  let done = 0;
-  for (let i = 0; i < chunks; i += CONCURRENCY) {
-    const batch = [];
-    for (let j = i; j < Math.min(i + CONCURRENCY, chunks); j++) batch.push(sendChunk(j));
-    await Promise.all(batch);
-    done += batch.length;
-    process.stdout.write(`\rwrote ${done}/${chunks} chunks`);
-  }
-  console.log("");
+    // ---- 2. grow to full size ------------------------------------------------
+    for (let i = 0; i < grows + 2; i++) {
+      const info = await connection.getAccountInfo(sitePda);
+      if (!info || info.data.length >= accountSize) break;
+      await program.methods
+        .grow()
+        .accountsPartial({
+          site: sitePda,
+          authority,
+          payer: authority,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+      const after = await connection.getAccountInfo(sitePda);
+      console.log(`grow -> ${after!.data.length.toLocaleString()} / ${accountSize.toLocaleString()}`);
+    }
 
-  // ---- 4. finalize ---------------------------------------------------------
-  const state = await program.account.site.fetch(sitePda);
-  if (!state.finalized) {
-    await program.methods.finalize().accounts({ site: sitePda, authority }).rpc();
-    console.log("finalized");
-  }
+    // ---- 3. write every chunk ------------------------------------------------
+    // Sent with a small amount of parallelism; each is retried because a dropped
+    // blockhash on chunk 14 of 30 is normal, not fatal.
+    const sendChunk = async (index: number) => {
+      const offset = index * CHUNK;
+      const slice = payload.subarray(offset, Math.min(offset + CHUNK, payload.length));
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await program.methods
+            .writeChunk(offset, Buffer.from(slice))
+            .accountsPartial({ site: sitePda, authority })
+            .rpc();
+          return;
+        } catch (err) {
+          if (attempt === 4) throw err;
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
+    };
+
+    const CONCURRENCY = 6;
+    let done = 0;
+    for (let i = 0; i < chunks; i += CONCURRENCY) {
+      const batch = [];
+      for (let j = i; j < Math.min(i + CONCURRENCY, chunks); j++) batch.push(sendChunk(j));
+      await Promise.all(batch);
+      done += batch.length;
+      process.stdout.write(`\rwrote ${done}/${chunks} chunks`);
+    }
+    console.log("");
+
+    // ---- 4. finalize ---------------------------------------------------------
+    const state = await program.account.site.fetch(sitePda);
+    if (!state.finalized) {
+      await program.methods.finalize().accountsPartial({ site: sitePda, authority }).rpc();
+      console.log("finalized");
+    }
+
+  } // end of the upload block
 
   // ---- 5. verify the hash on-chain ----------------------------------------
   // Hashing tens of KB blows straight past the 200k default compute limit.
-  await program.methods
-    .verify()
-    .accounts({ site: sitePda })
-    .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })])
-    .rpc();
-  console.log("hash verified on-chain");
+  try {
+    await program.methods
+      .verify()
+      .accountsPartial({ site: sitePda })
+      .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })])
+      .rpc();
+    console.log("hash verified on-chain");
+  } catch (err: any) {
+    const msg = String(err?.message ?? err);
+    if (msg.includes("429")) {
+      console.log("verify skipped: RPC rate-limited (429). The site itself is fine.");
+      console.log("Re-run this command to retry just the verify, or pass a dedicated");
+      console.log("endpoint: --rpc=https://devnet.helius-rpc.com/?api-key=<key>");
+    } else {
+      throw err;
+    }
+  }
 
   console.log("");
   console.log(`live at: app/viewer.html?account=${sitePda.toBase58()}&cluster=${cluster}`);

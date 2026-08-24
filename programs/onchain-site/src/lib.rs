@@ -4,7 +4,7 @@ use anchor_lang::solana_program::hash::hash;
 use anchor_lang::solana_program::program::invoke;
 use anchor_lang::solana_program::system_instruction;
 
-declare_id!("AdHWWgU2NXj6eBnz1WDPfpXHGyzi6jYWRjG5GZ8H1q8d");
+declare_id!("D14EC3f5go5eQnAawpkC396DmnG31jPQqWoNsgR4UNy7");
 
 /// Bytes reserved at the front of the account for the header.
 /// 8 (discriminator) + 120 (fields) = 128. The site payload starts at byte 128.
