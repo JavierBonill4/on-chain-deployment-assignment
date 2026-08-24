@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>On-Chain Site Gateway</title>
+<style>
+  :root {
+    --bg: #0e0e12; --panel: #17171d; --line: #2a2a34;
+    --text: #e8e8ef; --dim: #8b8b9a; --accent: #14f195; --accent2: #9945ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+  .bar {
+    display: flex; gap: .5rem; flex-wrap: wrap; align-items: center;
+    padding: .85rem 1.1rem; background: var(--panel);
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10;
+  }
+  .brand {
+    font-weight: 700; letter-spacing: -.01em; margin-right: .5rem;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  input, select, button {
+    font: inherit; font-size: .85rem; padding: .45rem .7rem;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: .5rem;
+  }
+  input { min-width: 22rem; flex: 1; font-family: ui-monospace, monospace; }
+  button { cursor: pointer; border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  button:hover { background: rgba(20,241,149,.1); }
+  .meta {
+    display: flex; gap: 1.5rem; flex-wrap: wrap;
+    padding: .6rem 1.1rem; font-size: .78rem; color: var(--dim);
+    font-family: ui-monospace, monospace; border-bottom: 1px solid var(--line);
+  }
+  .meta b { color: var(--text); font-weight: 500; }
+  .ok { color: var(--accent); }
+  .bad { color: #ff6b6b; }
+  #status { padding: 2rem 1.1rem; color: var(--dim); }
+  iframe { width: 100%; height: calc(100vh - 108px); border: 0; background: #fff; display: none; }
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <span class="brand">⛓ on-chain gateway</span>
+  <input id="acct" placeholder="site account address (base58)" spellcheck="false" />
+  <select id="cluster">
+    <option value="devnet">devnet</option>
+    <option value="mainnet-beta">mainnet-beta</option>
+    <option value="localnet">localnet</option>
+  </select>
+  <button id="load">Load</button>
+</div>
+
+<div class="meta" id="meta" hidden></div>
+<div id="status">Enter a site account address to fetch it straight from a Solana validator.</div>
+<iframe id="frame" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>
+
+<script>
+const HEADER_LEN = 128;
+const RPC = {
+  "devnet": "https://api.devnet.solana.com",
+  "mainnet-beta": "https://api.mainnet-beta.solana.com",
+  "localnet": "http://127.0.0.1:8899",
+};
+
+const $ = (id) => document.getElementById(id);
+const b58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function toBase58(bytes) {
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let out = "";
+  while (n > 0n) { out = b58[Number(n % 58n)] + out; n /= 58n; }
+  for (const b of bytes) { if (b === 0) out = "1" + out; else break; }
+  return out;
+}
+
+const hex = (bytes) => [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+
+async function gunzip(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function setStatus(msg, cls) {
+  $("status").innerHTML = cls ? `<span class="${cls}">${msg}</span>` : msg;
+  $("status").style.display = "block";
+  $("frame").style.display = "none";
+}
+
+async function load() {
+  const account = $("acct").value.trim();
+  const cluster = $("cluster").value;
+  if (!account) return setStatus("Enter an account address.", "bad");
+
+  setStatus("Fetching account from " + cluster + "…");
+  $("meta").hidden = true;
+
+  let value;
+  try {
+    const res = await fetch(RPC[cluster], {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "getAccountInfo",
+        params: [account, { encoding: "base64", commitment: "confirmed" }],
+      }),
+    });
+    const json = await res.json();
+    if (json.error) return setStatus("RPC error: " + json.error.message, "bad");
+    value = json.result && json.result.value;
+  } catch (e) {
+    return setStatus("Network error: " + e.message, "bad");
+  }
+
+  if (!value) return setStatus("No account at that address on " + cluster + ".", "bad");
+
+  const data = Uint8Array.from(atob(value.data[0]), c => c.charCodeAt(0));
+  if (data.length < HEADER_LEN) return setStatus("Account is too small to be a site.", "bad");
+
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const header = {
+    authority: toBase58(data.slice(8, 40)),
+    name: new TextDecoder().decode(data.slice(40, 72)).replace(/\0+$/, ""),
+    contentHash: data.slice(72, 104),
+    totalLen: dv.getUint32(104, true),
+    writtenLen: dv.getUint32(108, true),
+    encoding: data[112],
+    mime: data[113],
+    finalized: data[114] === 1,
+  };
+
+  if (header.totalLen === 0 || HEADER_LEN + header.totalLen > data.length) {
+    return setStatus("Header does not match account size — is this an on-chain site account?", "bad");
+  }
+
+  const payload = data.slice(HEADER_LEN, HEADER_LEN + header.totalLen);
+
+  // Recompute the hash in the browser. The chain committed to this value before a
+  // single byte was uploaded, so a match means nobody swapped the content en route.
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+  const hashOk = hex(digest) === hex(header.contentHash);
+
+  let html;
+  try {
+    html = new TextDecoder().decode(header.encoding === 1 ? await gunzip(payload) : payload);
+  } catch (e) {
+    return setStatus("Failed to decompress payload: " + e.message, "bad");
+  }
+
+  $("meta").hidden = false;
+  $("meta").innerHTML = [
+    `name <b>${header.name || "—"}</b>`,
+    `stored <b>${header.totalLen.toLocaleString()} B</b>`,
+    `decoded <b>${new Blob([html]).size.toLocaleString()} B</b>`,
+    `encoding <b>${header.encoding === 1 ? "gzip" : "identity"}</b>`,
+    `rent <b>${(((data.length + 128) * 6960) / 1e9).toFixed(6)} SOL</b>`,
+    `sealed <b class="${header.finalized ? "ok" : "bad"}">${header.finalized}</b>`,
+    `sha256 <b class="${hashOk ? "ok" : "bad"}">${hashOk ? "verified" : "MISMATCH"}</b>`,
+    `authority <b>${header.authority.slice(0, 8)}…</b>`,
+  ].join("");
+
+  $("status").style.display = "none";
+  $("frame").style.display = "block";
+  $("frame").srcdoc = html;
+}
+
+$("load").addEventListener("click", load);
+$("acct").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
+
+const params = new URLSearchParams(location.search);
+if (params.get("cluster")) $("cluster").value = params.get("cluster");
+if (params.get("account")) { $("acct").value = params.get("account"); load(); }
+</script>
+</body>
+</html>
